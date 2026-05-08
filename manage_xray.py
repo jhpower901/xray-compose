@@ -504,7 +504,7 @@ def save_qr_image(link: str, out_dir: Path, name: str, label: str) -> None:
         proc = subprocess.run(
             [
                 "curl", "-s",
-                "https://qr.anzam.kr/render",
+                "https://qr.anzam.kr/api",
                 "-H", "Content-Type: application/json",
                 "-d", "@-",
             ],
