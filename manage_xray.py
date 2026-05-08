@@ -15,9 +15,11 @@ LINKS_FILE = BASE_DIR / "generated_links.json"
 COMPOSE_FILE = BASE_DIR / "docker-compose.yml"
 
 REALITY_DIR = BASE_DIR / "xray-reality/config"
+WS_DIR = BASE_DIR / "xray-ws/config"
 XHTTP_DIR = BASE_DIR / "xray-xhttp/config"
 
 REALITY_INBOUND = REALITY_DIR / "05_inbounds.json"
+WS_INBOUND = WS_DIR / "05_inbounds.json"
 XHTTP_INBOUND = XHTTP_DIR / "05_inbounds.json"
 
 
@@ -125,9 +127,23 @@ def default_users_json() -> dict:
     return {
         "server": {
             "host": "vpn1.example.com",
-            "reality_port": 443,
-            "xhttp_port": 444,
+
+            # Public ports exposed to clients
+            "reality_port": 8443,
+            "ws_port": 443,
+            "xhttp_port": 8444,
+
+            # Internal container listen ports
+            "ws_listen_port": 10000,
+
+            # TLS/Reality camouflage/default example values
             "reality_sni": "www.microsoft.com",
+
+            # WebSocket is expected to be terminated by Caddy/HTTPS
+            "ws_sni": "vpn1.example.com",
+            "ws_host": "vpn1.example.com",
+            "ws_path": "/ws",
+
             "xhttp_path": "/xhttp",
             "xhttp_mode": "auto"
         },
@@ -136,6 +152,11 @@ def default_users_json() -> dict:
                 "name": "admin",
                 "id": str(uuid.uuid4()),
                 "email": "admin"
+            },
+            {
+                "name": "user1",
+                "id": str(uuid.uuid4()),
+                "email": "user1"
             }
         ],
         "reality": {
@@ -276,20 +297,54 @@ def build_xhttp_inbound(server: dict, users: list[dict], private_key: str, short
         ]
     }
 
+def build_ws_inbound(server: dict, users: list[dict]) -> dict:
+    clients = [
+        {
+            "id": user["id"],
+            "level": 0,
+            "email": user["email"]
+        }
+        for user in users
+    ]
+
+    return {
+        "inbounds": [
+            {
+                "listen": "0.0.0.0",
+                "port": int(server.get("ws_listen_port", 10000)),
+                "protocol": "vless",
+                "settings": {
+                    "clients": clients,
+                    "decryption": "none"
+                },
+                "streamSettings": {
+                    "network": "ws",
+                    "security": "none",
+                    "wsSettings": {
+                        "path": server["ws_path"]
+                    }
+                }
+            }
+        ]
+    }
+
 
 def write_protocol_configs(users_cfg: dict, private_key: str, short_id: str) -> None:
     server = users_cfg["server"]
     users = users_cfg["users"]
 
     build_common_config_files(REALITY_DIR)
+    build_common_config_files(WS_DIR)
     build_common_config_files(XHTTP_DIR)
 
     save_json(REALITY_INBOUND, build_reality_inbound(server, users, private_key, short_id))
+    save_json(WS_INBOUND, build_ws_inbound(server, users))
     save_json(XHTTP_INBOUND, build_xhttp_inbound(server, users, private_key, short_id))
 
 
 def write_compose_file(users_cfg: dict) -> None:
     server = users_cfg["server"]
+    ws_listen_port = int(server.get("ws_listen_port", 10000))
 
     compose = f"""
 services:
@@ -302,6 +357,17 @@ services:
     ports:
       - "{server['reality_port']}:{server['reality_port']}"
 
+  xray-ws:
+    image: ghcr.io/xtls/xray-core:26.2.6
+    container_name: xray-ws
+    restart: always
+    volumes:
+      - ./xray-ws/config:/usr/local/etc/xray:ro
+    expose:
+      - "{ws_listen_port}"
+    networks:
+      - proxy
+
   xray-xhttp:
     image: ghcr.io/xtls/xray-core:26.2.6
     container_name: xray-xhttp
@@ -310,6 +376,10 @@ services:
       - ./xray-xhttp/config:/usr/local/etc/xray:ro
     ports:
       - "{server['xhttp_port']}:{server['xhttp_port']}"
+
+networks:
+  proxy:
+    external: true
 """
     save_text(COMPOSE_FILE, compose)
 
@@ -319,8 +389,8 @@ def build_links(users_cfg: dict, public_key: str, short_id: str) -> dict:
     result = {}
 
     for user in users_cfg["users"]:
+        name = user["name"]
         uid = user["id"]
-        host_label = server["host"].split(".")[0].upper()
 
         reality_link = (
             f"vless://{uid}@{server['host']}:{server['reality_port']}"
@@ -332,7 +402,7 @@ def build_links(users_cfg: dict, public_key: str, short_id: str) -> dict:
             f"&pbk={quote(public_key)}"
             f"&sid={quote(short_id)}"
             f"&type=tcp"
-            f"#{host_label}_Reality"
+            f"#Reality://{name}@{server['host']}"
         )
 
         xhttp_link = (
@@ -346,22 +416,36 @@ def build_links(users_cfg: dict, public_key: str, short_id: str) -> dict:
             f"&type=xhttp"
             f"&path={quote(server['xhttp_path'])}"
             f"&mode={quote(server['xhttp_mode'])}"
-            f"#{host_label}_XHTTP"
+            f"#Xhttp://{name}@{server['host']}"
+        )
+
+        ws_link = (
+            f"vless://{uid}@{server['host']}:{server['ws_port']}"
+            f"?encryption=none"
+            f"&security=tls"
+            f"&sni={quote(server['ws_sni'])}"
+            f"&type=ws"
+            f"&host={quote(server['ws_host'])}"
+            f"&path={quote(server['ws_path'])}"
+            f"#WS://{name}@{server['host']}"
         )
 
         result[user["name"]] = {
             "email": user["email"],
             "id": uid,
             "reality": reality_link,
-            "xhttp": xhttp_link
+            "xhttp": xhttp_link,
+            "ws": ws_link
         }
 
     return result
 
 
 def restart_services() -> None:
-    subprocess.run(["docker", "restart", "xray-reality", "xray-xhttp"], check=True)
-
+    subprocess.run(
+        ["docker", "restart", "xray-reality", "xray-ws", "xray-xhttp"],
+        check=True
+    )
 
 def print_links(links: dict) -> None:
     print("\n========== GENERATED LINKS ==========\n")
@@ -376,6 +460,10 @@ def print_links(links: dict) -> None:
         print("[XHTTP]")
         print(data["xhttp"])
         save_qr_image(data["xhttp"], BASE_DIR / "qr_images", name, "xhttp")
+        print()
+        print("[WS]")
+        print(data["ws"])
+        save_qr_image(data["ws"], BASE_DIR / "qr_images", name, "WS")
         print()
         print("-" * 72)
     print("\n========== END ==========\n")
@@ -447,6 +535,7 @@ def save_qr_image(link: str, out_dir: Path, name: str, label: str) -> None:
 def init_layout() -> None:
     REALITY_DIR.mkdir(parents=True, exist_ok=True)
     XHTTP_DIR.mkdir(parents=True, exist_ok=True)
+    WS_DIR.mkdir(parents=True, exist_ok=True)
 
     if not USERS_FILE.exists():
         save_json(USERS_FILE, default_users_json())
@@ -457,11 +546,14 @@ def init_layout() -> None:
 
     build_common_config_files(REALITY_DIR)
     build_common_config_files(XHTTP_DIR)
+    build_common_config_files(WS_DIR)
 
     if not REALITY_INBOUND.exists():
         save_json(REALITY_INBOUND, {"inbounds": []})
     if not XHTTP_INBOUND.exists():
         save_json(XHTTP_INBOUND, {"inbounds": []})
+    if not WS_INBOUND.exists():
+        save_json(WS_INBOUND, {"inbounds": []})
 
     write_compose_file(users_cfg)
 
@@ -533,7 +625,7 @@ def main() -> int:
     if args.no_restart:
         print("- 컨테이너 재시작은 하지 않았습니다.")
     else:
-        print("- xray-reality / xray-xhttp 재시작 완료")
+        print("- xray-reality / xray-ws / xray-xhttp 재시작 완료")
 
     print_links(links)
     return 0

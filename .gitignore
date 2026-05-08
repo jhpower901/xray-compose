@@ -1,0 +1,11 @@
+# Ignore everything
+*
+
+# But keep directories traversable
+!*/
+
+# Keep Python scripts
+!*.py
+!README.md
+!.gitignore
+
